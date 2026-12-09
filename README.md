@@ -1,7 +1,5 @@
 # codex-org-settings-fix
 
-![Cover](cover.webp)
-
 An agent skill that fixes the ChatGPT / Codex desktop app on Windows when it is
 stuck at startup on **"Organization settings could not be loaded"** — "The app is
 paused until your organization settings can be loaded safely" — and Retry does
