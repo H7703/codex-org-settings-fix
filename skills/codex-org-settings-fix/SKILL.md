@@ -1,6 +1,6 @@
 ---
 name: codex-org-settings-fix
-version: 1.1.0
+version: 1.2.0
 description: "Fix the ChatGPT / Codex desktop app on Windows stuck at startup on 'Organization settings could not be loaded' / 'Unable to load organization settings' (app paused, Retry does nothing). Diagnoses from the app's own logs first — most often a CODEX_CLI_PATH override pointing at a third-party bridge executable that does not implement the startup policy-read protocol — then applies a reversible fix and verifies it in fresh logs. Use when a user hits this dialog, when Retry/sign-out/reinstall did not help, or when the dialog is being blamed on network, proxy, or antivirus."
 metadata:
   requires:
@@ -182,19 +182,40 @@ delete it there as well.
 Fully quit the app, rename `%LOCALAPPDATA%\OpenAI\Codex\bin` to `bin.bak`,
 relaunch — the app rebuilds it.
 
-### 6.5 If the variable keeps coming back: disable the writer's autostart (reversible)
+### 6.5 If the variable keeps coming back: find the actual writer first
 
-Some bridge apps rewrite `CODEX_CLI_PATH` at every sign-in. Disable their
-autostart via the StartupApproved marker — this does **not** delete the Run entry.
-Example below uses Marvis; substitute the bridge app's Run entry name:
+**v1.1.0 got this wrong, and a real reboot proved it.** Disabling the writer's
+Run autostart is not enough: on the field machine the variable was rewritten by
+the bridge app's **Windows service**, which a StartupApproved marker does not
+stop. The fix passed in-session, then the dialog returned after the next reboot.
+
+So: identify *what* writes the variable before disabling anything. Check, in
+this order:
+
+```powershell
+# 1. Services belonging to the bridge app (name pattern is an example)
+Get-Service | Where-Object { $_.Name -match 'marvis|bridge' -or $_.DisplayName -match 'marvis|bridge' }
+# 2. Scheduled tasks
+Get-ScheduledTask | Where-Object { $_.TaskName -match 'marvis|bridge' }
+# 3. Run / RunOnce entries, both hives
+Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+```
+
+- If the writer is a **Run entry**, disable it reversibly via the
+  StartupApproved marker — this does **not** delete the Run entry:
 
 ```powershell
 Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run' `
   -Name 'Marvis' -Value ([byte[]](3,0,0,0,0,0,0,0,0,0,0,0)) -Type Binary
 ```
 
-Also scan the other autostart locations (HKCU/HKLM `Run` and `RunOnce`, Task
-Scheduler, the Startup folder) — the write-back can come from any of them.
+- If the writer is a **service or scheduled task**, a Run marker will not help.
+  Either turn off the bridge auto-configuration inside the app's own settings
+  (the source fix, § Long-term A), or stop fighting the writer and use the
+  launcher workaround in 6.7 — do not disable a service the user may rely on
+  for other features without asking first.
+
+Whatever you disable, the fix is not proven until it survives a reboot (Step 7).
 
 ### 6.6 Refresh the environment block (the step everyone misses)
 
@@ -212,6 +233,36 @@ if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { Start-Pro
 
 Verify in a **new** PowerShell window: the Process scope should now be empty.
 
+Note: a launcher that deletes the variable and broadcasts the environment
+change (`WM_SETTINGCHANGE`) achieves the same refresh without restarting
+Explorer — that is the mechanism 6.7 relies on.
+
+### 6.7 Launcher workaround (when the writer cannot or should not be stopped)
+
+If a service keeps rewriting `CODEX_CLI_PATH` and the user does not want the
+service or the app's bridge setting touched, stop deleting the variable once
+and instead clear it at every launch:
+
+1. A small launcher script does, in order: delete
+   `HKCU:\Environment\CODEX_CLI_PATH`, clear the variable from its own process
+   environment, broadcast the environment change so other processes pick up
+   the removal, then start the app through its MSIX entry point (AppsFolder),
+   not by path to a copied exe.
+2. Give the user one desktop shortcut to the launcher and tell them plainly:
+   **this shortcut is now the only correct way to start the app.** Starting
+   the app from the Start menu still inherits the service-written variable
+   and the dialog returns — that is expected behaviour of this workaround,
+   not a failed fix.
+3. State the cost up front: each launch clears the variable, so the bridge
+   app's Codex integration that depended on it stays broken while this
+   workaround is in use. On the field machine that integration was already
+   unusable (it caused the dialog), so the real-world cost was zero.
+
+Field-verified 2026-12-10: same machine, 09:03 launch via the normal path
+logged `runtimeSource=override` + `policy-read reason=protocol`; a 10:50
+launch via the launcher logged `runtimeSource=bundled`, no `phase=policy-read`
+entries, running the official `...\WindowsApps\OpenAI.Codex_...\ChatGPT.exe`.
+
 ## Step 7 — Verify
 
 1. Launch the ChatGPT desktop app: reaching the main UI (sidebar / chat list /
@@ -226,6 +277,11 @@ executablePath="...\WindowsApps\OpenAI.Codex_<version>_...\app\resources\codex.e
 3. `policy read failed` entries must stop at the last pre-fix timestamp.
 4. A healthy log shows `in_app_updates_policy_latch ... policy=allowed` —
    the policy channel is open again.
+5. **Reboot test (mandatory when the variable was being rewritten):** reboot,
+   start the app the way the user normally would (or via the 6.7 launcher, if
+   that is the agreed path), and re-check the newest log. An in-session pass
+   alone is not a fix — v1.1.0 shipped without this step and the very first
+   user reboot brought the dialog back.
 
 ## Step 8 — If nothing above matched
 
@@ -240,7 +296,7 @@ delete the whole `.codex` folder or reset the app without the user's go-ahead.
 |---|---|---|
 | A — Fix at the source | Turn off the bridge app's Codex / CLI bridge auto-configuration in its settings | May lose that app's Codex integration |
 | B — Temporary (this skill's default path) | Delete the variable + disable autostart + refresh Explorer | Launching the bridge app by hand can write the variable back |
-| C — Isolated environment | Launch ChatGPT with its own environment, bypassing the user-level variable | Requires registry / shortcut changes |
+| C — Launcher (field-verified) | A shortcut whose launcher clears the variable, broadcasts the environment change, then starts the app via MSIX (Step 6.7) | The app must always be started from that shortcut; the bridge integration stays broken |
 
 ## Rollback
 
@@ -252,9 +308,10 @@ Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explo
 
 ## Common pitfalls
 
-1. **Fixed, then it came back**: a third-party client rewrites the variable at
-   sign-in. Handle the autostart entry too, and scan *all* autostart locations
-   (HKCU/HKLM Run, RunOnce, Task Scheduler, Startup folder).
+1. **Fixed, then it came back after reboot**: the writer is usually a Windows
+   **service**, not a Run entry — a StartupApproved marker cannot stop a
+   service. Find the writer first (Step 6.5), then choose: source fix, or the
+   6.7 launcher. Never declare the fix done before a reboot test.
 2. **Variable deleted but the app still fails immediately**: Explorer's cached
    environment block was not refreshed — see 6.6.
 3. **Don't rush to whitelist the app in antivirus**: this dialog is unrelated to
@@ -272,3 +329,11 @@ Field-tested on a real machine (Windows 11, December 2026). The diagnosis and
 repair were performed with **Marvis** — whose own Codex bridge had written the
 faulty override in the first place; its agent found the override in the logs and
 removed it. This skill was distilled from that repair session.
+
+v1.2.0 (2026-12-10): the v1.1.0 fix did not survive a reboot — Marvis's
+**service** rewrote the variable, and disabling the Run autostart could not
+stop it. Marvis then implemented the Step 6.7 launcher (Option C) on the same
+machine and verified it against the failing launch in the same morning's logs
+(`runtimeSource=override` at 09:03 vs `runtimeSource=bundled` at 10:50).
+Step 6.5 now requires identifying the writer before disabling anything, and
+Step 7 makes the reboot test mandatory.
